@@ -1,59 +1,91 @@
-import { next } from "@vercel/functions";
+import { next, rewrite } from "@vercel/functions";
 import {
+  AGENT_DISCOVERY_LINKS,
   getMarkdownAlternate,
-  getMarkdownDocument,
-  markdownResponse,
   negotiateRepresentation,
-  NOT_FOUND_MARKDOWN,
 } from "./src/agent-content.js";
 
 const VARY_HEADER = "Accept, Accept-Encoding";
+const APEX_ORIGIN = "https://rakazo.com";
+const WWW_HOST = "www.rakazo.com";
 
 export const config = {
-  matcher: ["/((?!api|_astro|.*\\..*).*)"],
+  matcher: ["/((?!api|_astro|.*\\..*).*)", "/sitemap.xml"],
 };
 
-export default function middleware(request: Request): Response {
+function permanentRedirect(location: string): Response {
+  return new Response(null, {
+    status: 301,
+    headers: { Location: location },
+  });
+}
+
+const MARKDOWN_HEADERS = {
+  "Content-Language": "en",
+  "Content-Type": "text/markdown; charset=utf-8",
+  Link: AGENT_DISCOVERY_LINKS,
+  Vary: VARY_HEADER,
+};
+
+/** The fetched response's caching headers, so a proxied Markdown page revalidates like the file. */
+function cachingHeaders(response: Response): Record<string, string> {
+  return Object.fromEntries(
+    ["Cache-Control", "ETag", "Last-Modified"].flatMap((name) => {
+      const value = response.headers.get(name);
+      return value ? [[name, value]] : [];
+    }),
+  );
+}
+
+/** Serves a page's Markdown twin, or the Markdown 404 when the path has no page. */
+async function markdownTwin(request: Request, twin: URL): Promise<Response> {
+  // Serve whole Markdown documents, including the fallback for missing pages.
+  const headers = new Headers(request.headers);
+  headers.delete("Range");
+  headers.delete("If-Range");
+  const init = { method: request.method, headers };
+  const found = await fetch(twin, init);
+  if (found.status !== 404)
+    return new Response(found.body, {
+      status: found.status,
+      headers: { ...cachingHeaders(found), ...MARKDOWN_HEADERS },
+    });
+  const notFound = await fetch(new URL("/404.md", twin), init);
+  return new Response(notFound.body, {
+    status: 404,
+    headers: { ...cachingHeaders(notFound), ...MARKDOWN_HEADERS, "X-Robots-Tag": "noindex" },
+  });
+}
+
+export default async function middleware(request: Request): Promise<Response> {
+  const url = new URL(request.url);
+
+  if (url.hostname.toLowerCase() === WWW_HOST) {
+    // Set the path after parsing the origin so leading slashes cannot replace the host.
+    const destination = new URL(APEX_ORIGIN);
+    destination.pathname = url.pathname;
+    destination.search = url.search;
+    return permanentRedirect(destination.toString());
+  }
+
+  if (url.pathname === "/sitemap.xml") return rewrite(new URL("/sitemap-index.xml", url));
+
   if (request.method !== "GET" && request.method !== "HEAD") return next();
 
-  const { pathname } = new URL(request.url);
-  const acceptHeader = request.headers.get("accept");
-  const representation = negotiateRepresentation(acceptHeader);
-  const markdown = getMarkdownDocument(pathname);
-  const genericAgentNotFound =
-    !markdown && (!acceptHeader?.trim() || acceptHeader.trim() === "*/*");
-
-  if (representation === "markdown" || genericAgentNotFound) {
-    return markdownResponse(
-      markdown ?? NOT_FOUND_MARKDOWN,
-      request.method,
-      markdown ? 200 : 404,
-    );
+  const markdownAlternate = getMarkdownAlternate(url.pathname);
+  if (markdownAlternate && negotiateRepresentation(request.headers.get("accept")) === "markdown") {
+    const destination = new URL(url);
+    destination.pathname = markdownAlternate;
+    return markdownTwin(request, destination);
   }
-
-  if (representation === "not-acceptable") {
-    return new Response(
-      request.method === "HEAD"
-        ? null
-        : "Not acceptable. Request text/html or text/markdown.\n",
-      {
-        status: 406,
-        headers: {
-          "Content-Type": "text/plain; charset=utf-8",
-          Vary: VARY_HEADER,
-        },
-      },
-    );
-  }
-
-  const markdownAlternate = getMarkdownAlternate(pathname);
   return next({
     headers: {
-      ...(markdownAlternate
-        ? {
-            Link: `<${markdownAlternate}>; rel="alternate"; type="text/markdown"`,
-          }
-        : {}),
+      Link: [
+        AGENT_DISCOVERY_LINKS,
+        ...(markdownAlternate
+          ? [`<${markdownAlternate}>; rel="alternate"; type="text/markdown"`]
+          : []),
+      ].join(", "),
       Vary: VARY_HEADER,
     },
   });

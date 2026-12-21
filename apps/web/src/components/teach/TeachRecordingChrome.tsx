@@ -1,11 +1,16 @@
-import { Trans } from "@lingui/react/macro";
+import { Trans, useLingui } from "@lingui/react/macro";
+import { useNow } from "@rakazo/chat-ui/hooks";
 import type { TaughtSkill } from "@rakazo/contracts";
-import { Button } from "@rakazo/ui-web";
-import { useEffect, useState } from "react";
+import { Button, Input } from "@rakazo/ui-web";
+import { CornerDownLeft } from "lucide-react";
+import type { FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useSpaceRpc } from "../../lib/query/space-rpc";
+import { enqueueTeachComputerInput } from "./teach-computer-input-chain";
 
-export function formatRemaining(expiresAt: string | null): string {
+export function formatRemaining(expiresAt: string | null, now = Date.now()): string {
   if (!expiresAt) return "10:00";
-  const ms = Math.max(0, new Date(expiresAt).getTime() - Date.now());
+  const ms = Math.max(0, new Date(expiresAt).getTime() - now);
   const totalSeconds = Math.floor(ms / 1000);
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
@@ -14,24 +19,22 @@ export function formatRemaining(expiresAt: string | null): string {
 
 export function TeachRecordingChrome({
   recording,
+  botId,
   busy,
   onStop,
   variant = "panel",
 }: {
   recording: TaughtSkill;
+  botId: string;
   busy?: boolean;
   onStop: () => void | Promise<void>;
   variant?: "panel" | "overlay";
 }) {
-  const [remaining, setRemaining] = useState(() => formatRemaining(recording.expiresAt));
+  const remaining = formatRemaining(recording.expiresAt, useNow(1000));
 
-  useEffect(() => {
-    setRemaining(formatRemaining(recording.expiresAt));
-    const timer = window.setInterval(() => {
-      setRemaining(formatRemaining(recording.expiresAt));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [recording.expiresAt]);
+  const protectedInput = (
+    <ProtectedTeachInput key={recording.id} botId={botId} skillId={recording.id} />
+  );
 
   if (variant === "overlay") {
     return (
@@ -39,15 +42,21 @@ export function TeachRecordingChrome({
         data-testid="teach-recording-overlay"
         className="flex min-w-0 flex-1 flex-col gap-1 px-3"
       >
-        <div className="truncate text-[13px] text-[#ECECEE]">
+        <div className="truncate text-body-sm text-foreground">
           <Trans>Recording: {recording.goal}</Trans>
         </div>
-        <div className="text-[12px] text-[#85858A]">
-          <Trans>{remaining} left · bot is watching, not acting</Trans>
+        <div className="flex flex-wrap gap-x-2 text-label text-muted-foreground">
+          <span>
+            <Trans>{remaining} left</Trans>
+          </span>
+          <span>
+            <Trans>Bot is watching, not acting</Trans>
+          </span>
         </div>
-        <div className="text-[12px] text-[#E65707]">
-          <Trans>Do not type passwords into the demo. Use Take control for credentials.</Trans>
+        <div className="text-label text-muted-foreground">
+          <Trans>Use Protected input for passwords.</Trans>
         </div>
+        {protectedInput}
       </div>
     );
   }
@@ -55,17 +64,23 @@ export function TeachRecordingChrome({
   return (
     <div
       data-testid="teach-recording"
-      className="rounded-[11px] border border-[#232326] bg-[#121214] px-3 py-3"
+      className="rounded-[11px] border border-border bg-card px-3 py-3"
     >
-      <div className="text-[14px] text-[#ECECEE]">
+      <div className="text-body text-foreground">
         <Trans>Recording: {recording.goal}</Trans>
       </div>
-      <div className="mt-1 text-[13px] text-[#85858A]">
-        <Trans>{remaining} left · bot is watching, not acting</Trans>
+      <div className="mt-1 flex flex-wrap gap-x-2 text-body-sm text-muted-foreground">
+        <span>
+          <Trans>{remaining} left</Trans>
+        </span>
+        <span>
+          <Trans>Bot is watching, not acting</Trans>
+        </span>
       </div>
-      <div className="mt-2 text-[13px] text-[#E65707]">
-        <Trans>Do not type passwords into the demo. Use Take control for credentials.</Trans>
+      <div className="mt-2 text-body-sm text-muted-foreground">
+        <Trans>Use Protected input for passwords.</Trans>
       </div>
+      <div className="mt-2">{protectedInput}</div>
       <Button
         type="button"
         variant="outline"
@@ -78,6 +93,79 @@ export function TeachRecordingChrome({
         <Trans>Stop teaching</Trans>
       </Button>
     </div>
+  );
+}
+
+function ProtectedTeachInput({ botId, skillId }: { botId: string; skillId: string }) {
+  const { t } = useLingui();
+  const rpc = useSpaceRpc();
+  const protectedInputRef = useRef<HTMLInputElement>(null);
+  const activeSkillIdRef = useRef<string | null>(skillId);
+  const pendingRef = useRef(false);
+  const [protectedText, setProtectedText] = useState("");
+  const [pending, setPending] = useState(false);
+  activeSkillIdRef.current = skillId;
+
+  useEffect(() => {
+    return () => {
+      if (activeSkillIdRef.current === skillId) activeSkillIdRef.current = null;
+    };
+  }, [skillId]);
+
+  function submitProtectedInput(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const text = protectedText;
+    if (!text || pendingRef.current) return;
+    const queuedSkillId = skillId;
+    pendingRef.current = true;
+    setPending(true);
+    void enqueueTeachComputerInput(botId, async () => {
+      try {
+        if (activeSkillIdRef.current !== queuedSkillId) return;
+        await rpc.computer.input({
+          botId,
+          kind: "clipboard",
+          payload: { text, sensitive: true, skillId: queuedSkillId },
+        });
+        if (activeSkillIdRef.current !== queuedSkillId) return;
+        setProtectedText((current) => (current === text ? "" : current));
+      } catch {
+        if (activeSkillIdRef.current === queuedSkillId) protectedInputRef.current?.focus();
+      } finally {
+        pendingRef.current = false;
+        if (activeSkillIdRef.current === queuedSkillId) setPending(false);
+      }
+    });
+    protectedInputRef.current?.blur();
+  }
+
+  return (
+    <form
+      data-testid="teach-protected-input"
+      className="flex min-w-0 items-center gap-1"
+      onSubmit={submitProtectedInput}
+    >
+      <Input
+        ref={protectedInputRef}
+        type="password"
+        autoComplete="off"
+        spellCheck={false}
+        value={protectedText}
+        onChange={(event) => setProtectedText(event.target.value)}
+        placeholder={t`Protected input`}
+        aria-label={t`Protected input`}
+        className="min-w-0 flex-1"
+      />
+      <Button
+        type="submit"
+        variant="ghost"
+        size="icon-sm"
+        aria-label={t`Type without recording`}
+        disabled={!protectedText || pending}
+      >
+        <CornerDownLeft size={16} strokeWidth={1.8} />
+      </Button>
+    </form>
   );
 }
 
