@@ -285,7 +285,7 @@ jobs:
         if: steps.current.outputs.current == 'true' && env.SCREENSHOT_AGENT == 'claude'
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          MODEL: ${{ vars.PR_SCREENSHOT_MODEL || 'claude-sonnet-5-5' }}
+          MODEL: ${{ vars.PR_SCREENSHOT_MODEL || 'claude-sonnet-5-6' }}
           BROWSER_TOOLS: ${{ steps.browser.outputs.tools }}
           SCHEMA: ${{ steps.browser.outputs.schema }}
         run: |

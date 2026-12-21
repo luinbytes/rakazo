@@ -285,8 +285,8 @@ bot and the judge can run on your own Claude plan instead; neither needs a key o
 their cost is reported as unknown:
 
 ```bash
-echo '{"provider":"claude-code","modelId":"claude-sonnet-5-5"}' > <judge-connection.json>
-pnpm test:evals --live --provider claude-code --model claude-opus-5-5 \
+echo '{"provider":"claude-code","modelId":"claude-sonnet-5-6"}' > <judge-connection.json>
+pnpm test:evals --live --provider claude-code --model claude-opus-5-6 \
   --judge-connection <judge-connection.json>
 ```
 
