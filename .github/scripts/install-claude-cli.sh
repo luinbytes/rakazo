@@ -5,6 +5,6 @@
 set -euo pipefail
 
 npm install --prefix "$RUNNER_TEMP/claude-cli" --no-save --no-package-lock --ignore-scripts \
-  @anthropic-ai/claude-code@2.1.334
+  @anthropic-ai/claude-code@2.1.354
 node "$RUNNER_TEMP/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs"
 "$RUNNER_TEMP/claude-cli/node_modules/.bin/claude" --version
