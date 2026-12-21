@@ -379,11 +379,6 @@ fun RakazoApp(openBotId: String? = null, onOpenBotConsumed: () -> Unit = {}) {
                 loadApprovalRules = {
                     withContext(Dispatchers.IO) { api.approvalRules(session.endpoint, session.token) }
                 },
-                setApprovalRule = { category ->
-                    withContext(Dispatchers.IO) {
-                        api.setApprovalRule(session.endpoint, session.token, category)
-                    }
-                },
                 removeApprovalRule = { id ->
                     withContext(Dispatchers.IO) {
                         api.removeApprovalRule(session.endpoint, session.token, id)
@@ -452,7 +447,6 @@ private fun LiveWorkspace(
     loadAccount: suspend () -> AccountRecord,
     loadUsage: suspend () -> UsageSummaryRecord,
     loadApprovalRules: suspend () -> List<ApprovalRuleRecord>,
-    setApprovalRule: suspend (String) -> ApprovalRuleRecord,
     removeApprovalRule: suspend (String) -> Unit,
     openBotId: String?,
     onOpenBotConsumed: () -> Unit,
@@ -516,7 +510,6 @@ private fun LiveWorkspace(
                 loadAccount = loadAccount,
                 loadUsage = loadUsage,
                 loadApprovalRules = loadApprovalRules,
-                setApprovalRule = setApprovalRule,
                 removeApprovalRule = removeApprovalRule,
                 onBack = { settingsOpen = false },
                 onSessionExpired = onSessionExpired,
@@ -973,7 +966,6 @@ private fun SettingsScreen(
     loadAccount: suspend () -> AccountRecord,
     loadUsage: suspend () -> UsageSummaryRecord,
     loadApprovalRules: suspend () -> List<ApprovalRuleRecord>,
-    setApprovalRule: suspend (String) -> ApprovalRuleRecord,
     removeApprovalRule: suspend (String) -> Unit,
     onBack: () -> Unit,
     onSessionExpired: () -> Unit,
@@ -987,7 +979,6 @@ private fun SettingsScreen(
     var usage by remember { mutableStateOf<UsageSummaryRecord?>(null) }
     var rules by remember { mutableStateOf<List<ApprovalRuleRecord>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
-    var savingRule by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
     fun handle(errorValue: IOException) {
@@ -1135,58 +1126,27 @@ private fun SettingsScreen(
             }
             item {
                 SettingsCard("Action confirmations") {
-                    Text(
-                        "Bots act without asking by default. Add exceptions for actions you want to review.",
-                        color = TextMuted,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    listOf("email" to "Ask before sending external email", "purchase" to "Ask before purchases")
-                        .forEach { (category, label) ->
-                            val enabled = rules.any {
-                                it.effect == "require_approval" && it.matchKind == "category" &&
-                                    it.matchValue == category
-                            }
-                            SettingsSwitch(label, null, enabled, enabled = savingRule == null) { checked ->
-                                val current = rules.firstOrNull {
-                                    it.effect == "require_approval" && it.matchKind == "category" &&
-                                        it.matchValue == category
-                                }
-                                savingRule = category
+                    if (rules.isEmpty()) {
+                        Text("Bots act without asking.", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                    }
+                    rules.forEach { rule ->
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(rule.matchValue, Modifier.weight(1f), color = TextSecondary)
+                            TextButton(onClick = {
                                 scope.launch {
                                     try {
-                                        if (checked) rules = rules + setApprovalRule(category)
-                                        else if (current != null) {
-                                            removeApprovalRule(current.id)
-                                            rules = rules.filterNot { it.id == current.id }
-                                        }
+                                        removeApprovalRule(rule.id)
+                                        rules = rules.filterNot { it.id == rule.id }
                                     } catch (errorValue: IOException) {
                                         handle(errorValue)
-                                    } finally {
-                                        savingRule = null
                                     }
                                 }
-                            }
+                            }) { Text("Remove", color = TextMuted) }
                         }
-                    rules.filterNot { it.matchKind == "category" && it.matchValue in setOf("email", "purchase") }
-                        .forEach { rule ->
-                            Row(
-                                Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(rule.matchValue, Modifier.weight(1f), color = TextSecondary)
-                                TextButton(onClick = {
-                                    scope.launch {
-                                        try {
-                                            removeApprovalRule(rule.id)
-                                            rules = rules.filterNot { it.id == rule.id }
-                                        } catch (errorValue: IOException) {
-                                            handle(errorValue)
-                                        }
-                                    }
-                                }) { Text("Remove", color = TextMuted) }
-                            }
-                        }
-                    if (savingRule != null) Text("Saving…", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
             error?.let { message -> item { ThreadError(message) } }

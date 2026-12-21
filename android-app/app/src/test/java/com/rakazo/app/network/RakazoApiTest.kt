@@ -83,6 +83,19 @@ class RakazoApiTest {
     }
 
     @Test
+    fun `accepts current run triggers and approval rule kinds`() {
+        val activity = parseActivity(
+            """{"json":{"runs":[{"runId":"run-1","botId":"maya","botName":"Maya","groupId":null,"groupName":null,"threadId":"thread-1","status":"running","trigger":"messaging","promptSnippet":"","updatedAt":"2026-12-21T00:00:00.000Z"},{"runId":"run-2","botId":"maya","botName":"Maya","groupId":null,"groupName":null,"threadId":"thread-2","status":"running","trigger":"created","promptSnippet":"","updatedAt":"2026-12-21T00:00:00.000Z"}]}}""",
+        )
+        val rules = parseApprovalRules(
+            """{"json":[{"id":"r1","effect":"require_approval","matchKind":"site","matchValue":"example.com"},{"id":"r2","effect":"always_allow","matchKind":"connection_tool","matchValue":"c1:send"},{"id":"r3","effect":"require_approval","matchKind":"category","matchValue":"email"}]}""",
+        )
+
+        assertEquals(listOf("messaging", "created"), activity.map { it.trigger })
+        assertEquals(listOf("site", "connection_tool", "category"), rules.map { it.matchKind })
+    }
+
+    @Test
     fun `sends the current thread rpc shape to an offline local server`() {
         var requestBody = ""
         var markReadBody = ""

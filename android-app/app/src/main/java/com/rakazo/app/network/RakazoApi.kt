@@ -132,17 +132,6 @@ class RakazoApi {
         return parseApprovalRules(response.body)
     }
 
-    fun setApprovalRule(endpoint: String, token: String, category: String): ApprovalRuleRecord {
-        require(category == "email" || category == "purchase")
-        val input = JSONObject()
-            .put("effect", "require_approval")
-            .put("matchKind", "category")
-            .put("matchValue", category)
-        val response = request(endpoint, "/rpc/approvalRules/set", token, rpcBody(input))
-        if (response.status !in 200..299) throw response.error("Could not save action confirmation")
-        return parseApprovalRule(response.body)
-    }
-
     fun removeApprovalRule(endpoint: String, token: String, id: String) {
         val response = request(
             endpoint,
@@ -383,14 +372,6 @@ internal fun parseUsageSummary(body: String): UsageSummaryRecord = try {
 internal fun parseApprovalRules(body: String): List<ApprovalRuleRecord> = try {
     val values = JSONObject(body).optJSONArray("json") ?: throw IOException("Invalid approval response")
     List(values.length()) { parseApprovalRule(values.requiredObject(it)) }
-} catch (error: IOException) {
-    throw error
-} catch (_: RuntimeException) {
-    throw IOException("Invalid approval response")
-}
-
-private fun parseApprovalRule(body: String): ApprovalRuleRecord = try {
-    parseApprovalRule(JSONObject(body).optJSONObject("json") ?: throw IOException("Invalid approval response"))
 } catch (error: IOException) {
     throw error
 } catch (_: RuntimeException) {
@@ -676,9 +657,13 @@ private val RUN_STATUSES = setOf(
     "cancelled",
 )
 private val SEARCH_KINDS = setOf("conversation", "message", "file", "link", "routine")
-private val RUN_TRIGGERS = setOf("user", "routine", "resume", "follow_up", "spawn", "skill", "bot_message", "webhook")
-private val APPROVAL_EFFECTS = setOf("always_allow", "require_approval")
-private val APPROVAL_MATCH_KINDS = setOf("tool", "connector", "category")
+private val RUN_TRIGGERS = setOf(
+    "user", "routine", "resume", "follow_up", "reaction", "call_end", "spawn", "skill", "bot_message",
+    "webhook", "messaging", "cloud_agent", "purchase", "media", "phone_call", "created", "tickets",
+    "helper", "helper_result",
+)
+private val APPROVAL_EFFECTS = setOf("always_allow", "require_approval", "deny")
+private val APPROVAL_MATCH_KINDS = setOf("tool", "connector", "category", "site", "connection_tool")
 
 private fun java.io.Reader.readLimitedText(): String {
     val result = StringBuilder()
