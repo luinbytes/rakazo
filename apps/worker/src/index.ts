@@ -1,168 +1,417 @@
-import type { JobPublisher, JobWorkerHost } from "@rakazo/adapter-kit";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { JobPublisher, JobQueueOrder, JobWorkerHost } from "@rakazo/adapter-kit";
+import { liveModelCatalogEnabled, unwrapEnvFromKeyManager } from "@rakazo/adapters";
 import { loadRootEnv } from "@rakazo/core/node/load-root-env";
+import { stopOnShutdownSignals } from "@rakazo/core/node/shutdown-signals";
+import { startWorkerHealth, watchWorkerMemory } from "./health.js";
 
 loadRootEnv();
+await unwrapEnvFromKeyManager();
 
 import {
-  createBackgroundJobHandlers,
-  createConnectorStack,
-  createJobReconciler,
+  apnsVoipConfig,
+  CodexCatalogCache,
+  closeServerFoundation,
+  configuredBotEmailProvider,
+  configuredEmailProvider,
+  configuredMessaging,
+  configuredPhoneCalls,
+  contentKeyProviderFromEnv,
+  createAgentHomeStore,
+  createArtifactStore,
+  createCloudAgentConnection,
+  createConnectorRuntime,
+  createDeadJobPruner,
+  createLifecycleEmailSender,
+  createMediaGenerationProvider,
+  createMeetingServices,
+  createPaymentWalletProvider,
   createPostgresReconciliationLeadership,
-  createRunExecutor,
+  createPushDelivery,
+  createReservedGraphileJobWorkerHost,
+  createRoutineRetryNoticeReconciler,
+  createRunReconciler,
+  createRunRuntime,
   createRunSandbox,
-  createRunSecretWriter,
-  EncryptedSecretStore,
-  ExpoPushProvider,
+  createTicketChangeNotifier,
+  drainRunAttempts,
+  emailProviderConfigFromEnv,
   GraphileJobPublisher,
-  GraphileJobWorkerHost,
+  homeCacheSweeper,
+  homeStorageSweeper,
   InMemoryJobQueue,
-  InstalledConnectorProvider,
-  isComposioEnabled,
-  isPipedreamEnabled,
-  LocalAgentHomeStore,
-  LocalArtifactStore,
-  McpConnector,
-  McpOAuthBroker,
+  machineCleanupRecords,
+  messagingEnvFromProcess,
+  openAiCompatAllowPublicHosts,
   PiAgentRuntime,
-  PipedreamConnector,
   PostgresRealtimeFanout,
-  pipedreamConfigFromEnv,
-  resolveDeploymentModel,
+  RemoteDiskAgentHomeStore,
+  RunJobPublisher,
+  RunStarter,
+  RunWorkerHost,
+  resolvePiSessionRoot,
   resolveSandboxProvider,
+  runRuntimeEnvFromProcess,
   ScriptedAgentRuntime,
-  WorkspaceMemoryProviderResolver,
+  SpaceMemoryProviderResolver,
+  sandboxProviderOptionsFromEnv,
+  shutdownPiTelemetry,
+  startServerFoundation,
+  UserDevices,
+  userDeviceForwardSecret,
+  withHostComputerScreen,
+  withRunWorker,
 } from "@rakazo/adapters";
-import { resolveEncryptionKey, resolveSupervisorToken } from "@rakazo/core";
-import { createDb, createThreadEvents } from "@rakazo/db";
+import { emailCopyAvailable } from "@rakazo/auth/email-copy";
+import { LIFECYCLE_EMAIL_KINDS } from "@rakazo/contracts";
+import { abortableDelay, parseEnvFlag } from "@rakazo/core";
+import {
+  MAX_SANDBOX_COMMAND_TIMEOUT_MS,
+  sandboxCommandTimeoutExceedsMax,
+} from "@rakazo/core/node/sandbox-command";
+import { resolveEncryptionKey, resolveSupervisorToken } from "@rakazo/core/node/secrets-guard";
+import {
+  createBoardEvents,
+  createDb,
+  databaseCapacityBackoffMs,
+  databaseOutage,
+  parsePositiveInteger,
+  runAsSystem,
+} from "@rakazo/db";
+import { bestEffort, SERVICE_NAMES } from "@rakazo/logging";
+import { createRootLogger } from "@rakazo/logging/axiom";
+import { watchEventLoopStalls } from "@rakazo/logging/event-loop";
 import { MarkdownMemoryStore } from "@rakazo/memory";
 
+const logger = await createRootLogger(SERVICE_NAMES.worker);
+
 async function main() {
+  const stopStallWatch = watchEventLoopStalls("worker.event_loop_stalled");
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) throw new Error("DATABASE_URL is required");
-  const { prisma, pool } = createDb(databaseUrl);
-  const realtime = new PostgresRealtimeFanout({
-    connectionString: process.env.REALTIME_DATABASE_URL ?? databaseUrl,
-    publisher: pool,
+  if (sandboxCommandTimeoutExceedsMax(process.env))
+    logger.warn("SANDBOX_COMMAND_TIMEOUT_MS is above the maximum; using the maximum", {
+      maximumMs: MAX_SANDBOX_COMMAND_TIMEOUT_MS,
+    });
+  const poolMax = parsePositiveInteger(process.env.DB_POOL_MAX, 8);
+  // Three queue listeners and reconciliation leadership hold connections. Leave
+  // room for job queries and transactions instead of starting a stalled worker.
+  if (process.env.WAKEUP_DRIVER !== "memory" && poolMax < 6)
+    throw new Error("DB_POOL_MAX must be at least 6 for the Graphile worker");
+  // Prisma, queue publishing, the three queue listeners and reconciliation
+  // leadership share one bounded pool rather than opening a pool per component.
+  // A larger max competes for Postgres max_connections (53300).
+  const created = createDb(databaseUrl, {
+    poolMax,
+    idleTimeoutMillis: parsePositiveInteger(process.env.DB_POOL_IDLE_MS, 0),
+    applicationName: "rakazo-worker",
+    keyProvider: contentKeyProviderFromEnv(),
   });
-  const secrets = new EncryptedSecretStore(resolveEncryptionKey(process.env));
-  const events = createThreadEvents(prisma, realtime, {
-    runSecretWriter: createRunSecretWriter(secrets),
+  const { pool } = created;
+  const foundation = await startServerFoundation({
+    prisma: created.prisma,
+    realtime: new PostgresRealtimeFanout({
+      connectionString: process.env.REALTIME_DATABASE_URL ?? databaseUrl,
+      publisher: pool,
+    }),
+    encryptionKey: resolveEncryptionKey(process.env),
+    runningExperiments: process.env.EXPERIMENTS,
   });
+  const { prisma, realtime, secrets, analytics, experiments, events } = foundation;
+  // Fail at boot rather than on the first catalog read, which would fail a run.
+  liveModelCatalogEnabled(process.env);
+  const env = runRuntimeEnvFromProcess(process.env);
+  // Read per request by model connections; refuse a bad value at boot like the API does.
+  openAiCompatAllowPublicHosts();
+  const boardEvents = createBoardEvents(realtime);
   const runtime =
-    process.env.AGENT_RUNTIME === "scripted" ? new ScriptedAgentRuntime() : new PiAgentRuntime();
-  const dataDir = process.env.DATA_DIR ?? "./data";
-  // Same resolver the API uses, so both processes agree on provider, model and key.
-  const { key: deploymentModelKey } = resolveDeploymentModel();
+    process.env.AGENT_RUNTIME === "scripted"
+      ? new ScriptedAgentRuntime()
+      : new PiAgentRuntime({ sessionRoot: resolvePiSessionRoot(env.dataDir) });
   const sandboxProvider = resolveSandboxProvider(process.env);
-  const sandbox = createRunSandbox(sandboxProvider, {
+  const sandboxOptions = sandboxProviderOptionsFromEnv(process.env);
+  const memoryProviders = new SpaceMemoryProviderResolver(prisma, secrets);
+  const home = createAgentHomeStore(env.dataDir, prisma, process.env, {
+    saveLimits: env.workspaceSaveLimits,
+    pool: pool,
+  });
+  const artifacts = createArtifactStore(env.dataDir, prisma);
+  const shutdown = new AbortController();
+  const inMemoryJobs = process.env.WAKEUP_DRIVER === "memory" ? new InMemoryJobQueue() : undefined;
+  // A stop lets the runs this worker is executing end their turn before they are handed back.
+  // Only where the deployment says a stopping worker is left alone that long: one killed
+  // within seconds would leave a run mid-turn waiting for its lease to expire.
+  const draining = process.env.RUN_DRAIN_ENABLED === "true";
+  const runDrain = drainRunAttempts(shutdown.signal, draining);
+  const runs = new RunStarter(realtime, { signal: shutdown.signal });
+  const stopMemoryWatch = watchWorkerMemory(() => runs.activeRuns, shutdown.signal);
+  const jobs: JobPublisher & JobQueueOrder =
+    inMemoryJobs ?? new RunJobPublisher(prisma, new GraphileJobPublisher(pool, prisma), runs);
+  foundation.useJobs(jobs);
+  const connectors = createConnectorRuntime(env, { prisma, secrets, events, jobs });
+  const sandbox = await createRunSandbox(sandboxProvider, {
+    ...sandboxOptions,
     supervisorUrl: process.env.SANDBOX_SUPERVISOR_URL ?? "http://127.0.0.1:7091",
     supervisorToken: sandboxProvider === "docker" ? resolveSupervisorToken(process.env) : undefined,
-    e2bApiKey: process.env.E2B_API_KEY,
-    daytonaApiKey: process.env.DAYTONA_API_KEY,
-    daytonaApiUrl: process.env.DAYTONA_API_URL,
-    daytonaTarget: process.env.DAYTONA_TARGET,
-    boxApiKey: process.env.BOX_API_KEY,
-    boxApiUrl: process.env.BOX_API_URL ?? process.env.BOX_BASE_URL,
-    dataDir,
-    prisma,
-  });
-  const mcpOAuth = new McpOAuthBroker(prisma, secrets);
-  const mcp = new McpConnector(
+    dataDir: env.dataDir,
     prisma,
     secrets,
-    {
-      stdioEnabled: process.env.MCP_STDIO_ENABLED === "true",
-      allowedCommands: (process.env.MCP_STDIO_ALLOWED_COMMANDS ?? "")
-        .split(",")
-        .map((v) => v.trim())
-        .filter(Boolean),
-    },
-    mcpOAuth,
-  );
-  const pipedreamConfig = pipedreamConfigFromEnv({
-    pipedreamClientId: process.env.PIPEDREAM_CLIENT_ID,
-    pipedreamClientSecret: process.env.PIPEDREAM_CLIENT_SECRET,
-    pipedreamProjectId: process.env.PIPEDREAM_PROJECT_ID,
-    pipedreamEnvironment: process.env.PIPEDREAM_ENVIRONMENT,
-    encryptionKey: resolveEncryptionKey(process.env),
+    unreferencedMachines: machineCleanupRecords(jobs),
+    remoteDiskHome: home instanceof RemoteDiskAgentHomeStore ? home : undefined,
   });
-  const pipedream = isPipedreamEnabled(pipedreamConfig)
-    ? new PipedreamConnector(pipedreamConfig)
+  const { messaging, installations: messagingInstallations } = configuredMessaging({
+    prisma,
+    secrets,
+    jobs,
+    env: {
+      ...messagingEnvFromProcess(process.env),
+      slackClientId: process.env.SLACK_CLIENT_ID?.trim() || undefined,
+      slackClientSecret: process.env.SLACK_CLIENT_SECRET?.trim() || undefined,
+    },
+    deploymentModelConfigured: env.deploymentModelConfigured,
+    openSignup: process.env.MESSAGING_OPEN_SIGNUP === "true",
+    // Never poll inbound here: the API process owns the inbound sink.
+    pollInboundMessages: false,
+  });
+  const ticketChanges = createTicketChangeNotifier({
+    boardEvents,
+    jobs,
+    prisma,
+    deploymentLabs: env.deploymentLabs,
+  });
+  // One provider instance so emulator launches and polls share the same Map.
+  const cloudAgent = createCloudAgentConnection();
+  const paymentWallet = await createPaymentWalletProvider();
+  const mediaGeneration = createMediaGenerationProvider();
+  // Shared with the reconciler so a stuck wait uses the same push path as a finish notice.
+  const { notifications, workActivities } = await createPushDelivery({
+    prisma,
+    jobs,
+    encryptionKey: env.encryptionKey,
+    expoAccessToken: process.env.EXPO_ACCESS_TOKEN,
+    apnsVoip: apnsVoipConfig(process.env),
+  });
+  foundation.useWorkActivities(workActivities);
+  const email = configuredBotEmailProvider({
+    smtpUrl: process.env.BOT_EMAIL_SMTP_URL?.trim() || undefined,
+    domain: process.env.INBOUND_EMAIL_DOMAIN?.trim() || undefined,
+  });
+  // Account mail, for the lifecycle mails the queue holds. A job whose mail has no copy here, or
+  // with no account mail at all, is dropped. Read only when some lifecycle mail has copy, so
+  // incomplete mail settings never stop a worker that sends none.
+  const lifecycleEmailKinds = LIFECYCLE_EMAIL_KINDS.filter((kind) => emailCopyAvailable(kind));
+  const accountEmail =
+    lifecycleEmailKinds.length > 0
+      ? configuredEmailProvider(emailProviderConfigFromEnv(process.env))
+      : undefined;
+  const lifecycleEmail = accountEmail
+    ? createLifecycleEmailSender({
+        kinds: lifecycleEmailKinds,
+        prisma,
+        email: accountEmail,
+        jobs,
+        analytics,
+      })
     : undefined;
-  const stack = createConnectorStack(isComposioEnabled(process.env.COMPOSIO_API_KEY), undefined, [
-    new InstalledConnectorProvider(prisma, secrets),
-    ...(pipedream ? [pipedream] : []),
-    mcp,
-  ]);
-  const connector = stack.destination;
-  await connector.start();
-  const memoryProviders = new WorkspaceMemoryProviderResolver(prisma, secrets);
-  const home = new LocalAgentHomeStore(dataDir);
-  const artifacts = new LocalArtifactStore(dataDir);
-  const inMemoryJobs = process.env.WAKEUP_DRIVER === "memory" ? new InMemoryJobQueue() : undefined;
-  const jobs: JobPublisher = inMemoryJobs ?? new GraphileJobPublisher(databaseUrl);
-  const jobHost: JobWorkerHost = inMemoryJobs ?? new GraphileJobWorkerHost(databaseUrl);
-  const executor = createRunExecutor({
+  const {
+    provider: meetingProvider,
+    meetings,
+    calendar: meetingCalendar,
+  } = await createMeetingServices({ prisma, jobs, events, env });
+  const phoneCalls = await configuredPhoneCalls({ prisma, events, jobs, realtime, notifications });
+  const { executor, jobHandlers, messagingDelivery, teamChat } = createRunRuntime(env, connectors, {
+    analytics,
+    experiments,
+    phoneCalls,
+    pageRevisionRuntime: new PiAgentRuntime(),
+    mediaGeneration,
+    meetingWork: meetingProvider && meetings.work.bind(meetings),
+    meetingCalendar,
     prisma,
     runtime,
+    // Live per-account Codex catalog; never refreshes or writes credentials.
+    codexCatalog: new CodexCatalogCache(),
     sandbox,
     memory: new MarkdownMemoryStore(prisma),
     memoryProviders,
     home,
     artifacts,
-    connector: stack.connector,
-    connectors: stack.connector,
-    listConnectedPluginSlugs: stack.composio?.listConnectedSlugs.bind(stack.composio),
-    secrets: [deploymentModelKey ?? "", process.env.COMPOSIO_API_KEY ?? ""].filter(Boolean),
     secretStore: secrets,
-    deploymentModelKey,
-    dataDir,
-    notifications: new ExpoPushProvider(dataDir),
+    notifications,
     jobs,
     events,
+    onTicketChange: ticketChanges,
+    email,
+    lifecycleEmail,
+    messaging,
+    isMessagingInstallationActive: messagingInstallations
+      ? (id: string) => messagingInstallations.isActive(id)
+      : undefined,
+    cloudAgent,
+    // Device sockets live in an API process; the worker forwards to whichever one holds it.
+    userDevices: withHostComputerScreen(
+      parseEnvFlag("USER_DEVICES_ENABLED", process.env.USER_DEVICES_ENABLED, true)
+        ? new UserDevices({
+            prisma,
+            forwardSecret: userDeviceForwardSecret(env.encryptionKey),
+          })
+        : undefined,
+      {
+        prisma,
+        sandboxKind: sandboxProvider,
+        url: sandboxOptions.hostComputerUrl,
+        token: sandboxOptions.hostComputerToken,
+      },
+    ),
+    paymentWallet,
+    realtime,
+    ...runDrain.signals,
   });
 
-  const jobHandlers = createBackgroundJobHandlers({
-    executor,
-    prisma,
-    sandbox,
-    home,
-    jobs,
-    events,
-    workerId: process.pid.toString(),
-    runtime,
-    secretStore: secrets,
-    memoryProviders,
-    deploymentModelKey,
-  });
-  await jobHost.start(jobHandlers);
-  const reconciler = createJobReconciler({
-    prisma,
-    jobs,
-    leadership: createPostgresReconciliationLeadership(pool),
-  });
-  reconciler.start();
+  const jobHost: JobWorkerHost =
+    inMemoryJobs ??
+    withRunWorker(
+      new RunWorkerHost(prisma, realtime, runs, { pool }),
+      createReservedGraphileJobWorkerHost(pool, {
+        concurrency: parsePositiveInteger(process.env.GRAPHILE_WORKER_CONCURRENCY, 4),
+      }),
+    );
 
+  const reconciler = createRunReconciler(
+    {
+      analytics,
+      prisma,
+      secretStore: secrets,
+      phoneCalls,
+      jobs,
+      events,
+      notifications,
+      cloudAgent,
+      userCloudAgents: connectors.userCloudAgents,
+      paymentWallet,
+      mediaGeneration,
+    },
+    {
+      leadership: createPostgresReconciliationLeadership(pool),
+      reconcileRoutineRetryNotices: inMemoryJobs
+        ? undefined
+        : createRoutineRetryNoticeReconciler(pool, (runId) =>
+            executor.notifyRoutineRetryAttemptsExhausted(runId),
+          ),
+      reconcileHomeCache: homeCacheSweeper(home, { pool, sandbox, signal: shutdown.signal }),
+      reconcileHomeStorage: homeStorageSweeper(home, shutdown.signal),
+      reconcileDeadJobs: inMemoryJobs ? undefined : createDeadJobPruner(pool),
+    },
+    { messagingDelivery, teamChat },
+  );
+  let stopHealth: (() => Promise<void>) | undefined;
   let stopping = false;
-  const stop = async () => {
-    if (stopping) return;
-    stopping = true;
-    await reconciler.stop();
-    await jobHost.stop();
-    await jobs.close();
-    await realtime.close();
-    await connector.stop();
-    await mcp.close();
-    await prisma.$disconnect().catch(() => undefined);
-    await pool.end().catch(() => undefined);
+  let stopped: Promise<void> | undefined;
+  const stop = () =>
+    (stopped ??= (async () => {
+      stopping = true;
+      shutdown.abort();
+      try {
+        await stopHealth?.();
+        await reconciler.stop();
+        await jobHost.stop();
+        await email?.drain?.();
+        await accountEmail?.drain?.();
+        await closeServerFoundation(foundation, { jobs, connectors });
+        // Once the job hosts have stopped, only work they gave up on can still hold a
+        // connection, such as Graphile's listener whose UNLISTEN never answered, so the
+        // wait is bounded; the process exits right after.
+        await Promise.race([bestEffort("close database pool", pool.end()), abortableDelay(10_000)]);
+      } finally {
+        stopStallWatch();
+        stopMemoryWatch();
+        await analytics?.flush();
+        await shutdownPiTelemetry();
+        await logger.flush({ timeoutMs: 2_000 });
+      }
+    })());
+  const stopNow = () => {
+    runDrain.end();
+    return stop();
   };
-  process.once("SIGTERM", () => void stop());
-  process.once("SIGINT", () => void stop());
+  // Exit rather than wait on a hung job that was handed back, which another worker now retries.
+  // process.exitCode keeps a crash that arrives while draining from exiting as a clean stop.
+  stopOnShutdownSignals(() =>
+    stop().then(
+      () => process.exit(),
+      async (error) => {
+        logger.error("worker shutdown failed", error);
+        await logger.flush({ timeoutMs: 2_000 });
+        process.exit(1);
+      },
+    ),
+  );
+  // graphile-worker fires completeJob()/failJobs() without awaiting them. When the
+  // database is unavailable (53300, a saturated pool's checkout timeout, read-only
+  // during a failover) that rejection is unhandled. Exiting on 53300 is a crash loop:
+  // Docker restarts the process before Postgres has reaped the old backends. Exiting
+  // on a checkout timeout aborts every active run over one transient stall. Stay up on
+  // those rejections only, logged once per outage — do not resume after
+  // uncaughtException (Node leaves the process in an undefined state).
+  process.on("uncaughtException", (error) => {
+    logger.error("uncaughtException", error);
+    process.exitCode = 1;
+    void stopNow().finally(() => process.exit(1));
+  });
+  process.on("unhandledRejection", (reason) => {
+    if (databaseOutage.failed(reason, "job queue")) return;
+    logger.error("unhandledRejection", reason);
+    process.exitCode = 1;
+    void stopNow().finally(() => process.exit(1));
+  });
 
-  console.log("rakazo worker ready");
+  // Direct runs may already be active while the scheduler waits for the database: out of
+  // capacity, read-only or unreachable. Keep retrying without exiting, logging the outage
+  // once; the handlers above drain them on shutdown.
+  for (let attempt = 0; !stopping; attempt += 1) {
+    try {
+      await jobHost.start(jobHandlers);
+      databaseOutage.succeeded();
+      break;
+    } catch (error) {
+      if (stopping) return;
+      if (!databaseOutage.failed(error, "worker start", { fromDatabaseConnection: true })) {
+        await stopNow();
+        throw error;
+      }
+      await sleep(databaseCapacityBackoffMs(attempt), undefined, { signal: shutdown.signal }).catch(
+        () => undefined,
+      );
+    }
+  }
+  if (stopping) return;
+  reconciler.start();
+  // Docker restarts an exited worker but not an unhealthy one. A runner that stays down while the
+  // database answers gets a fresh process; during an outage the runner relaunches by itself, and
+  // a restarted worker would only fail its startup against the same database.
+  stopHealth = startWorkerHealth(
+    {
+      reconciled: reconciler.lastCompletedAt,
+      jobsDownSince: () => jobHost.jobsDownSince?.(),
+    },
+    (downMs) => {
+      if (databaseOutage.unavailable || stopping) return;
+      logger.error("job runner stayed down; exiting", undefined, { "jobs.down_ms": downMs });
+      process.exitCode = 1;
+      void stopNow().finally(() => process.exit(1));
+    },
+  );
+
+  logger.info("worker ready", { degraded: secrets.describe().capabilities.degraded ?? false });
 }
 
-main().catch((error) => {
-  console.error(error);
+// The worker only does cross-tenant work: job dispatch, reconcilers, leadership and
+// realtime, all keyed by ids rather than a signed-in user. This is its one
+// row-level security bypass; jobs re-enter it explicitly (see wakeup.ts).
+runAsSystem("worker process", main).catch(async (error) => {
+  logger.error("worker startup failed", error);
+  await logger.flush({ timeoutMs: 2_000 });
+  // jobHost.start retries 53300 without bound above, so a saturated Postgres at
+  // that step does not reach here. Other startup failures still exit.
   process.exit(1);
 });

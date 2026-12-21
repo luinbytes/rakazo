@@ -1,6 +1,7 @@
 {
   "$schema": "https://turbo.build/schema.json",
   "globalPassThroughEnv": ["COREPACK_ENABLE_DOWNLOAD_PROMPT"],
+  "globalDependencies": ["scripts/build-server.mjs", "tsconfig.base.json"],
   "tasks": {
     "generate": {
       "cache": false
@@ -12,13 +13,15 @@
         "DATABASE_URL",
         "ENCRYPTION_KEY",
         "GIT_SHA",
+        "PUBLIC_CRISP_WEBSITE_ID",
         "PUBLIC_POSTHOG_HOST",
-        "PUBLIC_POSTHOG_KEY"
+        "PUBLIC_POSTHOG_KEY",
+        "RAKAZO_DESKTOP_PUSH"
       ],
       "outputs": ["dist/**", "src/generated/**"]
     },
     "check": {
-      "dependsOn": ["^check", "^generate"]
+      "dependsOn": ["^check", "^generate", "generate"]
     },
     "test": {
       "dependsOn": ["^generate"],
@@ -26,8 +29,14 @@
     },
     "dev": {
       "cache": false,
-      "env": ["PUBLIC_POSTHOG_HOST", "PUBLIC_POSTHOG_KEY"],
-      "persistent": true
+      "env": ["PUBLIC_CRISP_WEBSITE_ID", "PUBLIC_POSTHOG_HOST", "PUBLIC_POSTHOG_KEY"],
+      "persistent": true,
+      "passThroughEnv": [
+        "RAKAZO_HOST",
+        "RAKAZO_DEV_HOST",
+        "RAKAZO_ALLOWED_HOSTS",
+        "RAKAZO_REPLAYED_TOOL_TEXT_BUDGET_BYTES"
+      ]
     }
   }
 }
